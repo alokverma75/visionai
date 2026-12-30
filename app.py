@@ -1,43 +1,44 @@
 import base64
 from io import BytesIO
+import json
 import time
 import cv2
 from openai import OpenAI
+import pandas as pd
 from PIL import Image
 import streamlit as st
 
-st.set_page_config(page_title="Security Video Analyzer", layout="wide")
+st.set_page_config(page_title="AI Video Frame Analyzer", layout="wide")
 st.title("🎬 AI Video Frame Analyzer")
-st.caption("Powered by Quantium Labs")
+st.caption("Powered by Quantum Labs • Structured Timeline Table")
 
-# Connect to OpenRouter using your Streamlit Secret API key
+# FIXED: Added /api/v1 to base_url
 client = OpenAI(
-    base_url="https://openrouter.ai",
+    base_url="https://openrouter.ai/api/v1",
     api_key=st.secrets["OPENROUTER_API_KEY"],
 )
 
-# Sidebar settings for clean client demos
 with st.sidebar:
   st.header("Demo Settings")
   interval_sec = st.number_input(
       "Analyze every (seconds)", min_value=5, max_value=120, value=30, step=5
   )
+  # FIXED: Updated to active Dec 2026 free vision models
   model_id = st.selectbox(
       "Vision Model (Free Tier)",
       [
-          "qwen/qwen-2.5-vl-72b-instruct:free",
-          "qwen/qwen3-235b-a22b-vl:free",
           "openrouter/free",
+          "nvidia/nemotron-3.5-super-vl:free",
+          "google/gemma-4-26b-a4b-it:free",
+          "google/gemma-4-31b-it:free",
       ],
       help=(
-          "Switch to openrouter/free if a specific free endpoint is"
-          " temporarily busy."
+          "openrouter/free automatically picks an available free vision model."
       ),
   )
 
 
 def encode_frame(frame_bgr):
-  # Resize slightly to speed up upload and stay well within token limits
   image = Image.fromarray(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB))
   image.thumbnail((1024, 1024))
   buffered = BytesIO()
@@ -45,7 +46,16 @@ def encode_frame(frame_bgr):
   return base64.b64encode(buffered.getvalue()).decode("utf-8"), image
 
 
-col1, col2 = st.columns([1, 1.2])
+def parse_json_response(raw_text):
+  cleaned = raw_text.strip()
+  if cleaned.startswith("```"):
+    cleaned = cleaned.split("\n", 1)[-1]
+  if cleaned.endswith("```"):
+    cleaned = cleaned.rsplit("```", 1)[0]
+  return json.loads(cleaned.strip())
+
+
+col1, col2 = st.columns([1, 1.3])
 
 with col1:
   uploaded_video = st.file_uploader(
@@ -68,7 +78,17 @@ with col2:
     timestamps = list(range(0, max(1, duration), int(interval_sec)))
     progress_bar = st.progress(0, text="Extracting and analyzing frames...")
 
-    full_report = [f"VIDEO ANALYSIS REPORT\n{'='*50}\n"]
+    table_rows = []
+    thumbnails = []
+
+    prompt = (
+        "Analyze this video frame and respond ONLY with a valid JSON object "
+        "using these exact keys:\n"
+        '{"people": "...", "activity": "...", "objects": "...", '
+        '"awards_trophies": "...", "readable_text": "...", "summary": "..."}\n'
+        "Keep each value concise (1 short phrase or sentence). Do not include"
+        " markdown or extra text."
+    )
 
     for idx, sec in enumerate(timestamps):
       cap.set(cv2.CAP_PROP_POS_MSEC, sec * 1000)
@@ -77,6 +97,7 @@ with col2:
         continue
 
       b64_img, pil_img = encode_frame(frame)
+      thumbnails.append((sec, pil_img))
 
       try:
         response = client.chat.completions.create(
@@ -84,18 +105,7 @@ with col2:
             messages=[{
                 "role": "user",
                 "content": [
-                    {
-                        "type": "text",
-                        "text": (
-                            "Describe this frame clearly. Include:\n"
-                            "1. People visible\n"
-                            "2. What is happening\n"
-                            "3. Objects visible\n"
-                            "4. Any awards or trophies\n"
-                            "5. Any readable text\n"
-                            "6. One sentence summary"
-                        ),
-                    },
+                    {"type": "text", "text": prompt},
                     {
                         "type": "image_url",
                         "image_url": {
@@ -104,20 +114,32 @@ with col2:
                     },
                 ],
             }],
-            max_tokens=250,
+            max_tokens=300,
         )
-        analysis = response.choices[0].message.content
+        raw_content = response.choices[0].message.content
+        data = parse_json_response(raw_content)
+
+        table_rows.append({
+            "Time (s)": f"{sec}s",
+            "Summary": data.get("summary", ""),
+            "People Visible": data.get("people", ""),
+            "What Is Happening": data.get("activity", ""),
+            "Objects": data.get("objects", ""),
+            "Awards / Trophies": data.get("awards_trophies", ""),
+            "Readable Text": data.get("readable_text", ""),
+        })
+
       except Exception as e:
-        analysis = f"⚠️ API Rate Limit or Error at {sec}s: {str(e)}"
+        table_rows.append({
+            "Time (s)": f"{sec}s",
+            "Summary": f"Error: {str(e)}",
+            "People Visible": "-",
+            "What Is Happening": "-",
+            "Objects": "-",
+            "Awards / Trophies": "-",
+            "Readable Text": "-",
+        })
 
-      # Display each frame result neatly in the UI
-      with st.expander(f"⏱️ Timestamp: {sec}s", expanded=(idx == 0)):
-        st.image(pil_img, width=280)
-        st.markdown(analysis)
-
-      full_report.append(f"\nTIME: {sec} seconds\n{'-'*30}\n{analysis}\n")
-
-      # Update progress and pause briefly to respect OpenRouter's 20 req/min free limit
       progress_bar.progress(
           (idx + 1) / len(timestamps),
           text=f"Processed {idx + 1} of {len(timestamps)} frames...",
@@ -129,12 +151,20 @@ with col2:
     progress_bar.empty()
     st.success("Analysis complete!")
 
-    # Download button for the text report
-    report_text = "\n".join(full_report)
+    df = pd.DataFrame(table_rows)
+    st.dataframe(df, use_container_width=True, hide_index=True)
+
+    with st.expander("🖼️ View Extracted Frame Thumbnails"):
+      thumb_cols = st.columns(min(4, max(1, len(thumbnails))))
+      for i, (t_sec, t_img) in enumerate(thumbnails):
+        with thumb_cols[i % 4]:
+          st.image(t_img, caption=f"{t_sec}s", use_container_width=True)
+
+    csv_data = df.to_csv(index=False).encode("utf-8")
     st.download_button(
-        label="📥 Download Full Report (.txt)",
-        data=report_text,
-        file_name="video_summary.txt",
-        mime="text/plain",
+        label="📥 Download Table as CSV (Excel)",
+        data=csv_data,
+        file_name="video_analysis_table.csv",
+        mime="text/csv",
         use_container_width=True,
     )
